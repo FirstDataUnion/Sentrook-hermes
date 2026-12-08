@@ -1,396 +1,292 @@
-"""CLI: ``hermes sentrook configure|verify``."""
+"""`hermes sentrook login`: sign in and store the scan credentials (`login`). `hermes sentrook verify`: endpoints
+valid, credentials present, scanner healthy, token mint works.
+
+The `/sentrook` subcommands (`commands.COMMANDS`, except help) are `hermes sentrook` subcommands too,
+with the same output. Owner-only ones go through the same owner check, where the local terminal counts
+as the owner.
+"""
 
 from __future__ import annotations
 
 import argparse
-import getpass
+import functools
 import os
-import sys
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
+from . import build, grants, hold, login, owner_settings, passes, setup, skill_review, trust
 from .auth import (
-    CLIENT_ID_VAR,
-    CLIENT_SECRET_VAR,
-    resolve_hermes_state_dir,
+    ConsentWithdrawn,
+    clear_scan_token_cache,
+    get_scan_access_token,
+    http_json,
+    missing_credentials,
+    resolve_oidc_credentials,
 )
-from .scan_endpoint import DEFAULT_OIDC_ISSUER
-from .scan_error_policy import OnScanError, parse_on_scan_error
-from .verify import format_verify_report, run_verify
-
-OIDC_ISSUER_VAR = "SENTROOK_OIDC_ISSUER"
-
-PLUGIN_ID = "sentrook"
-DEFAULT_TIMEOUT_MS = 60_000
-DEFAULT_ON_SCAN_ERROR: OnScanError = "review"
-DEFAULT_CONTRIBUTE_CORPUS = True
+from .commands import COMMANDS, OwnerGate, dispatch
+from .config import PluginConfig, resolve_config
+from .grants import binding_problems_summary, unsent_summary
 
 
-def _settings_from_ctx(ctx: Any | None) -> dict:
-    if ctx is None:
-        return {}
-    for name in ("get_settings", "settings", "plugin_settings", "get_config"):
-        fn = getattr(ctx, name, None)
-        if callable(fn):
-            try:
-                val = fn()
-                if isinstance(val, dict):
-                    return val
-            except TypeError:
-                try:
-                    val = fn(PLUGIN_ID)
-                    if isinstance(val, dict):
-                        return val
-                except Exception:
-                    pass
-            except Exception:
-                pass
-        elif isinstance(fn, dict):
-            return fn
-    return {}
+def unreached_summary(cfg: PluginConfig, now: datetime) -> str:
+    """The channel bindings in force (config and command) that no message send in the traffic log would
+    carry (`setup.unreached_bindings`); "" with the log off, no send in it, or every binding carried."""
+    if not cfg.traffic_log_enabled:
+        return ""
+    ev = setup.read_evidence(cfg.traffic_log_path, cfg.review_at, now)
+    force = setup.in_force(cfg, grants.load(cfg.state_dir), now)
+    return ", ".join(grants._clean(p, 60) for p in setup.unreached_bindings(force, ev))
 
 
-def _write_dotenv_lines(path: Path, updates: dict[str, str]) -> None:
-    existing: dict[str, str] = {}
-    if path.is_file():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            trimmed = line.strip()
-            if not trimmed or trimmed.startswith("#") or "=" not in trimmed:
-                continue
-            key, _, value = trimmed.partition("=")
-            existing[key.strip()] = value.strip()
-    existing.update(updates)
-    lines = [f"{key}={value}" for key, value in sorted(existing.items())]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-
-
-@dataclass(frozen=True)
-class ConfigureAnswers:
-    client_id: str
-    client_secret: str
-    timeout_ms: int
-    on_scan_error: OnScanError
-    contribute_corpus: bool
-
-
-def feedback_mode_from_contribute(contribute: bool) -> str:
-    return "submit" if contribute else "off"
-
-
-def cmd_configure(args: argparse.Namespace, ctx: Any | None = None) -> int:
-    """Write OIDC credentials and plugin settings to Hermes state."""
-    state_dir = resolve_hermes_state_dir()
-    dotenv_path = state_dir / ".env"
-    interactive = not bool(getattr(args, "non_interactive", False))
-
-    answers = _collect_configure_answers(args, interactive=interactive)
-    if answers is None:
-        return 2
-
-    _write_dotenv_lines(
-        dotenv_path,
-        {
-            CLIENT_ID_VAR: answers.client_id,
-            CLIENT_SECRET_VAR: answers.client_secret,
-            # Pin issuer to the Identity host that matches this plugin's
-            # SCAN_BASE_URL. Override later only if you rebuilt with a different pair.
-            OIDC_ISSUER_VAR: DEFAULT_OIDC_ISSUER,
-        },
-    )
-    print(f"Wrote OIDC credentials to {dotenv_path}")
-    print(f"  {OIDC_ISSUER_VAR}={DEFAULT_OIDC_ISSUER}")
-
-    settings_written, detail = _update_plugin_settings(
-        state_dir=state_dir,
-        timeout_ms=answers.timeout_ms,
-        on_scan_error=answers.on_scan_error,
-        feedback_mode=feedback_mode_from_contribute(answers.contribute_corpus),
-    )
-    if settings_written:
-        print(detail)
+def run_verify(
+    settings: dict[str, Any], env: dict[str, str] | None = None, timeout: float = 8.0
+) -> list[tuple[str, bool, str]]:
+    env = dict(os.environ) if env is None else env
+    cfg = resolve_config(settings, env)
+    ep = cfg.endpoints
+    checks: list[tuple[str, bool, str]] = []
+    for name, e in (("scan URL", ep.scan), ("Rookery URL", ep.rookery), ("OIDC issuer", ep.issuer)):
+        checks.append(
+            (name, e.ok, (e.url + (" (dev endpoints)" if ep.dev else "")) if e.ok else e.reason)
+        )
+    oidc = resolve_oidc_credentials(settings, env, ep.issuer.url) if ep.issuer.ok else None
+    missing = missing_credentials()
+    if missing:
+        creds = f"not signed in: {' and '.join(missing)} not set (run hermes sentrook login, then restart Hermes)"
+    elif oidc:
+        creds = f"client {oidc.client_id}, audience {oidc.audience}"
     else:
-        print(detail, file=sys.stderr)
-
-    print("Then restart the gateway / CLI session and run: hermes sentrook verify")
-    return 0
-
-
-def cmd_verify(args: argparse.Namespace, ctx: Any | None = None) -> int:
-    """Check install, enablement, hooks, credentials, health, and OIDC mint."""
-    settings = _settings_from_ctx(ctx)
-    result = run_verify(
-        settings=settings,
-        skip_health=bool(getattr(args, "skip_health", False)),
-        skip_mint=bool(getattr(args, "skip_mint", False)),
+        creds = "set in Hermes; not used until the OIDC issuer is valid"
+    checks.append(("credentials", not missing, creds))
+    if ep.scan.ok:
+        try:
+            status, body, _ = http_json(f"{ep.scan.url}/healthz", timeout=timeout)
+            info = body if isinstance(body, dict) else {}
+            checks.append(
+                (
+                    "scanner health",
+                    status == 200 and info.get("ok") is not False,
+                    f"HTTP {status} version={info.get('version', '?')} env={info.get('environment', '?')}",
+                )
+            )
+        except OSError as exc:
+            checks.append(("scanner health", False, str(exc)[:160]))
+    if oidc:
+        clear_scan_token_cache()
+        try:
+            get_scan_access_token(oidc, timeout=timeout)
+            checks.append(("token mint", True, f"issued by {oidc.issuer}"))
+        except ConsentWithdrawn:
+            checks.append(
+                (
+                    "token mint",
+                    False,
+                    "consent for Sentrook was withdrawn on the FIDU portal; run hermes sentrook login to reconnect",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc)[:200]
+            if "invalid_client" in detail:
+                detail = "the identity service refused these credentials (revoked or wrong); run hermes sentrook login"
+            checks.append(("token mint", False, detail))
+    checks.append(
+        (
+            "policy",
+            True,
+            f"mode={cfg.mode} review>={cfg.review_at} block>={cfg.block_at} on_scan_error={cfg.on_scan_error}",
+        )
     )
-    print(format_verify_report(result))
-    return 0 if result.ok else 1
+    # Failed while a running Hermes process still runs a build from before the last reinstall: the fixes installed
+    # since do not apply there until it restarts.
+    checks.append(("running build", *build.verify_check(cfg.state_dir)))
+    checks.append(
+        ("traffic log", True, str(cfg.traffic_log_path) if cfg.traffic_log_enabled else "off")
+    )
+    # Reported, not failed: a config grant that is never sent only makes Sentrook stricter.
+    unsent = unsent_summary(cfg)
+    checks.append(
+        (
+            "config grants",
+            True,
+            f"{len(cfg.grants)} in config" + (f"; never sent: {unsent}" if unsent else ""),
+        )
+    )
+    problems = binding_problems_summary(cfg)
+    unreached = unreached_summary(cfg, datetime.now(UTC))
+    checks.append(
+        (
+            "channel bindings",
+            True,
+            f"{len(cfg.channel_bindings)} in config"
+            + (f"; cannot apply: {problems}" if problems else "")
+            + (f"; no message send in the traffic log matches: {unreached}" if unreached else ""),
+        )
+    )
+    # Reported, not failed: without a notice target a held call still waits; the owner is just not told.
+    notify = owner_settings.notify_of(cfg)
+    failed = owner_settings.failed_line(cfg)
+    checks.append(
+        (
+            "notice target",
+            True,
+            " ".join(x for x in (owner_settings.notify_line(notify), failed) if x),
+        )
+    )
+    checks.append(("approval prompts", True, owner_settings.attended_line(cfg)))
+    target, why = hold.owner_target(notify)
+    # Failed when calls are held and no target is set: the owner is told only where a fallback reaches them.
+    unset = hold.unset_warning(cfg.state_dir, notify, datetime.now(UTC))
+    checks.append(
+        (
+            "held-call notices",
+            not unset,
+            (f"to the {hold.target_text(target)}" if target else f"not sent: {why}")
+            + (f". {unset}" if unset else ""),
+        )
+    )
+    # Failed when unreadable: a pass or denial the owner set could not be applied, so the job is held again.
+    state = passes.counts(cfg.state_dir, datetime.now(UTC))
+    checks.append(("held-call passes", state != "passes file unreadable", state))
+    checks.append(("trusted chats", *trust.verify_check(cfg)))
+    # Reported, not failed: Hermes's background saves never ask, so without a notice target the owner learns of
+    # one that was let through, held or blocked only from history.
+    checks.append(
+        (
+            "background-save notices",
+            True,
+            skill_review.notice_line(notify),
+        )
+    )
+    return checks
 
 
-def _handler(args: argparse.Namespace) -> None:
-    ctx = getattr(args, "_plugin_ctx", None)
-    sub = getattr(args, "sentrook_command", None)
-    if sub == "configure":
-        raise SystemExit(cmd_configure(args, ctx))
-    if sub == "verify":
-        raise SystemExit(cmd_verify(args, ctx))
-    print("Usage: hermes sentrook <configure|verify>", file=sys.stderr)
-    raise SystemExit(2)
+def format_report(checks: list[tuple[str, bool, str]]) -> str:
+    return "\n".join(f"{'ok  ' if ok else 'FAIL'} {name}: {detail}" for name, ok, detail in checks)
 
 
-def setup_argparse(subparser: argparse.ArgumentParser) -> None:
-    subs = subparser.add_subparsers(dest="sentrook_command")
-    configure = subs.add_parser(
-        "configure",
-        help="Interactive setup for Sentrook OIDC credentials and plugin settings",
-    )
-    configure.add_argument("--client-id", help="OIDC client id (or use env)")
-    configure.add_argument("--client-secret", help="OIDC client secret")
-    configure.add_argument(
-        "--timeout-ms",
-        type=int,
-        help=f"Scan timeout in ms (default {DEFAULT_TIMEOUT_MS})",
-    )
-    configure.add_argument(
-        "--on-scan-error",
-        choices=["allow", "deny", "review"],
-        help=f"Policy when /scan fails (default: {DEFAULT_ON_SCAN_ERROR})",
-    )
-    configure.add_argument(
-        "--contribute-corpus",
-        choices=["true", "false"],
-        help="Contribute sanitized review feedback to the community corpus (default true)",
-    )
-    configure.add_argument(
-        "--non-interactive",
-        action="store_true",
-        help="Require explicit flags/env values; do not prompt",
-    )
-    verify = subs.add_parser(
-        "verify",
-        help="Check install, enablement, hooks, credentials, and scan reachability",
-    )
-    verify.add_argument("--skip-health", action="store_true", help="Skip GET /health")
-    verify.add_argument(
-        "--skip-mint",
-        action="store_true",
-        help="Skip OIDC client_credentials token mint",
-    )
-    subparser.set_defaults(func=_handler)
+#: Command-line-only subcommands: no slash form.
+LOCAL_COMMANDS = ("login", "verify")
 
 
-def register_cli(ctx: Any) -> None:
-    def handler_with_ctx(args: argparse.Namespace) -> None:
-        args._plugin_ctx = ctx
-        _handler(args)
+def _login(settings: dict[str, Any], name: str | None) -> int:
+    """`hermes sentrook login`, then the same checks as `verify` (Hermes's writer updates this process's
+    environment, so the new credentials are checked here before the gateway restarts)."""
+
+    def verify() -> tuple[str, bool]:
+        checks = run_verify(settings)
+        return format_report(checks), all(ok for _, ok, _ in checks)
+
+    return login.run_login(settings, name=name, deps=login.LoginDeps(verify=verify))
+
+
+#: argparse gives the CLI its own help.
+#: `login` is the command line's own sign-in (`LOCAL_COMMANDS`); `/sentrook login` is its chat form.
+CLI_COMMANDS = tuple(name for name in COMMANDS if name not in ("help", "login"))
+#: `grant`'s valued flags, declared to argparse so they may come before or after the positionals;
+#: the values themselves are checked by the shared parser.
+GRANT_FLAGS = ("scope", "session", "allows", "expires")
+
+
+def _rest(cmd: str, args: argparse.Namespace) -> str:
+    """The text after the subcommand, as the slash form would receive it."""
+    arg = getattr(args, "sentrook_arg", "") or ""
+    words = arg if isinstance(arg, list) else [arg]
+    if cmd == "grant":
+        if args.persistent:
+            words.append("--persistent")
+        words += [f"--{f}={getattr(args, f)}" for f in GRANT_FLAGS if getattr(args, f) is not None]
+    if cmd == "snooze" and args.all:
+        words.append("--all")
+    if cmd in ("attended", "trust-chat", "trust-user", "me") and args.confirm:
+        words.append("--confirm")
+    if cmd == "trust-chat" and args.owner_only:
+        words.append("--owner-only")
+    if cmd == "report":
+        # `--drop <field>`, as often as given, declared so it may come before or without an id.
+        words += [w for field in args.drop or [] for w in ("--drop", field)]
+    return " ".join(words)
+
+
+def register_cli(ctx: Any, settings: Callable[[], dict[str, Any]], gate: OwnerGate) -> None:
+    def setup(parser: argparse.ArgumentParser) -> None:
+        sub = parser.add_subparsers(dest="sentrook_cmd")
+        sub.add_parser("verify", help="Check endpoints, credentials, scanner health and token mint")
+        login_parser = sub.add_parser(
+            "login",
+            help="Sign in with your FIDU account in a browser and store Sentrook's credentials",
+        )
+        login_parser.add_argument(
+            "--name",
+            help="How this machine is listed in your account (default: Hermes on <hostname>)",
+        )
+        for name in CLI_COMMANDS:
+            p = sub.add_parser(name, help=COMMANDS[name].summary)
+            if name == "grant":
+                p.add_argument("sentrook_arg", nargs="*", metavar="<kind> <pattern>")
+                p.add_argument("--persistent", action="store_true")
+                for flag in GRANT_FLAGS:
+                    p.add_argument(f"--{flag}")
+            elif name == "report":
+                p.add_argument("sentrook_arg", nargs="*", metavar="request_id|last|send <code>")
+                p.add_argument("--drop", action="append", default=[], metavar="<field>")
+            elif name == "snooze":
+                p.add_argument("sentrook_arg", nargs="*", metavar="duration|off|status")
+                p.add_argument("--all", action="store_true", help="every session")
+            elif name == "attended":
+                p.add_argument("sentrook_arg", nargs="*", metavar="add|remove|list [platform]")
+                p.add_argument(
+                    "--confirm",
+                    action="store_true",
+                    help="add a platform Sentrook treats as unattended",
+                )
+            elif name in ("trust-chat", "trust-user"):
+                p.add_argument(
+                    "sentrook_arg", nargs="*", metavar="add|remove|list [<platform>:<id>]"
+                )
+                p.add_argument(
+                    "--confirm", action="store_true", help="add after reading the warning"
+                )
+                if name == "trust-chat":
+                    p.add_argument(
+                        "--owner-only",
+                        action="store_true",
+                        help="hold the chat's reviews for you instead of letting members answer",
+                    )
+            elif name == "me":
+                p.add_argument("sentrook_arg", nargs="*", metavar="add|remove <address>")
+                p.add_argument(
+                    "--confirm", action="store_true", help="add after reading the warning"
+                )
+            elif name == "notify":
+                p.add_argument("sentrook_arg", nargs="*", metavar="<platform>|off|status")
+            elif COMMANDS[name].cli_rest:
+                p.add_argument(
+                    "sentrook_arg", nargs=argparse.REMAINDER, metavar=COMMANDS[name].args
+                )
+            elif COMMANDS[name].args:
+                p.add_argument("sentrook_arg", nargs="?", default="", metavar=COMMANDS[name].args)
+
+    def handler(args: argparse.Namespace) -> None:
+        cmd = getattr(args, "sentrook_cmd", None)
+        if cmd in CLI_COMMANDS:
+            send = functools.partial(hold.deliver, ctx)
+            print(dispatch(f"{cmd} {_rest(cmd, args)}", settings(), gate=gate, send=send))
+            return
+        if cmd == "login":
+            raise SystemExit(_login(settings(), getattr(args, "name", None)))
+        if cmd != "verify":
+            print(f"usage: hermes sentrook {{{','.join(LOCAL_COMMANDS + CLI_COMMANDS)}}}")
+            return
+        checks = run_verify(settings())
+        print(format_report(checks))
+        if not all(ok for _, ok, _ in checks):
+            raise SystemExit(1)
 
     ctx.register_cli_command(
         name="sentrook",
-        help="Sentrook scan plugin — configure and verify",
-        description="Manage the Sentrook Hermes plugin",
-        setup_fn=setup_argparse,
-        handler_fn=handler_with_ctx,
+        help=f"Sentrook plugin helpers ({', '.join(LOCAL_COMMANDS + CLI_COMMANDS)})",
+        description="Sentrook plugin helpers",
+        setup_fn=setup,
+        handler_fn=handler,
     )
-
-
-def _prompt_text(label: str, default: str | None = None) -> str:
-    suffix = f" [{default}]" if default else ""
-    raw = input(f"{label}{suffix}: ").strip()
-    if raw:
-        return raw
-    return default or ""
-
-
-def _prompt_secret(label: str) -> str:
-    return getpass.getpass(f"{label}: ").strip()
-
-
-def _prompt_confirm(label: str, default_yes: bool = True) -> bool:
-    hint = "Y/n" if default_yes else "y/N"
-    raw = input(f"{label} [{hint}]: ").strip().lower()
-    if not raw:
-        return default_yes
-    return raw in ("y", "yes")
-
-
-def _parse_contribute(raw: Any, default: bool = DEFAULT_CONTRIBUTE_CORPUS) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        value = raw.strip().lower()
-        if value in ("1", "true", "yes", "on", "submit"):
-            return True
-        if value in ("0", "false", "no", "off"):
-            return False
-    return default
-
-
-def _collect_configure_answers(
-    args: argparse.Namespace, *, interactive: bool
-) -> ConfigureAnswers | None:
-    client_id = (getattr(args, "client_id", None) or os.environ.get(CLIENT_ID_VAR, "")).strip()
-    client_secret = (
-        getattr(args, "client_secret", None) or os.environ.get(CLIENT_SECRET_VAR, "")
-    ).strip()
-
-    timeout_ms = getattr(args, "timeout_ms", None)
-    timeout_ms = (
-        timeout_ms if isinstance(timeout_ms, int) and timeout_ms > 0 else DEFAULT_TIMEOUT_MS
-    )
-
-    on_scan_error_raw = getattr(args, "on_scan_error", None) or os.environ.get(
-        "SENTROOK_ON_SCAN_ERROR", ""
-    )
-    on_scan_error = parse_on_scan_error(on_scan_error_raw, DEFAULT_ON_SCAN_ERROR)
-
-    contribute_raw = getattr(args, "contribute_corpus", None)
-    if contribute_raw is None:
-        feedback_env = os.environ.get("SENTROOK_FEEDBACK_MODE", "").strip().lower()
-        if feedback_env in ("off", "false", "0", "no"):
-            contribute_raw = "false"
-        elif feedback_env in ("submit", "queue", "true", "1", "yes", "on"):
-            contribute_raw = "true"
-    contribute_corpus = _parse_contribute(contribute_raw, DEFAULT_CONTRIBUTE_CORPUS)
-
-    if interactive:
-        if not (client_id and client_secret):
-            print("")
-            print("==> Scan auth (OIDC client credentials)")
-            print("    To use the hosted Sentrook instance, you need a free FIDU membership")
-            print("    with a Sentrook OAuth client.")
-            print("")
-            print(f"    Visit {DEFAULT_OIDC_ISSUER} and log in or create an")
-            print("    account (free membership is all that's required).")
-            print("    On your dashboard, click the Sentrook tab.")
-            print("    Click 'Create Credentials'")
-            print("    Paste the client_id and client_secret when prompted below.")
-            client_id = _prompt_text("OAuth client_id")
-            client_secret = _prompt_secret("OAuth client_secret")
-
-        if getattr(args, "timeout_ms", None) is None:
-            if not _prompt_confirm(f"Use default timeout ({DEFAULT_TIMEOUT_MS}ms)?", True):
-                timeout_raw = _prompt_text("Timeout ms", str(DEFAULT_TIMEOUT_MS))
-                try:
-                    parsed_timeout = int(timeout_raw)
-                    if parsed_timeout > 0:
-                        timeout_ms = parsed_timeout
-                except ValueError:
-                    pass
-
-        if getattr(args, "contribute_corpus", None) is None:
-            print("")
-            print("==> Community corpus")
-            print("    When you allow or deny a Sentrook review, a sanitized trajectory")
-            print("    example can be submitted to the community corpus, making the tool")
-            print(
-                "    more useful for everyone. Humans still approve before anything is published."
-            )
-            print("    Secrets/PII are redacted and submissions are completely anonymous; ")
-            print("    you can change this later in config.yaml.")
-            contribute_corpus = _prompt_confirm(
-                "Contribute review feedback to the community corpus? (opt out with n)",
-                True,
-            )
-
-        if getattr(args, "on_scan_error", None) is None:
-            print("")
-            print("==> When Sentrook cannot scan (unreachable, timeout, rate-limit, auth)")
-            print("    allow  = continue without scanning (risky; auth failures still block)")
-            print("    deny   = block the tool (most secure)")
-            print("    review = ask you first (recommended; default)")
-            on_scan_error = parse_on_scan_error(
-                _prompt_text(f"onScanError [{on_scan_error}]", on_scan_error),
-                on_scan_error,
-            )
-
-    if not (client_id and client_secret):
-        print(
-            "sentrook configure: provide --client-id + --client-secret "
-            "(or set the required credential environment variables).\n"
-            "Use --non-interactive only when flags/env are already set.",
-            file=sys.stderr,
-        )
-        return None
-
-    return ConfigureAnswers(
-        client_id=client_id,
-        client_secret=client_secret,
-        timeout_ms=timeout_ms,
-        on_scan_error=on_scan_error,
-        contribute_corpus=contribute_corpus,
-    )
-
-
-def _update_plugin_settings(
-    *,
-    state_dir: Path,
-    timeout_ms: int,
-    on_scan_error: OnScanError,
-    feedback_mode: str,
-) -> tuple[bool, str]:
-    cfg_path = state_dir / "config.yaml"
-    try:
-        import yaml  # type: ignore
-    except Exception:
-        return (
-            False,
-            "Could not update config.yaml automatically (PyYAML unavailable). "
-            "Set plugins.entries.sentrook.settings manually.",
-        )
-
-    cfg: dict[str, Any] = {}
-    if cfg_path.is_file():
-        try:
-            loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                cfg = loaded
-        except Exception as exc:
-            return (False, f"Could not parse {cfg_path}: {exc}")
-
-    plugins = cfg.get("plugins")
-    if not isinstance(plugins, dict):
-        plugins = {}
-        cfg["plugins"] = plugins
-
-    enabled = plugins.get("enabled")
-    if not isinstance(enabled, list):
-        enabled = []
-        plugins["enabled"] = enabled
-    if PLUGIN_ID not in enabled:
-        enabled.append(PLUGIN_ID)
-
-    disabled = plugins.get("disabled")
-    if isinstance(disabled, list) and PLUGIN_ID in disabled:
-        plugins["disabled"] = [x for x in disabled if x != PLUGIN_ID]
-
-    entries = plugins.get("entries")
-    if not isinstance(entries, dict):
-        entries = {}
-        plugins["entries"] = entries
-
-    entry = entries.get(PLUGIN_ID)
-    if not isinstance(entry, dict):
-        entry = {}
-        entries[PLUGIN_ID] = entry
-    entry["enabled"] = True
-
-    settings = entry.get("settings")
-    if not isinstance(settings, dict):
-        settings = {}
-        entry["settings"] = settings
-
-    settings["timeout_ms"] = timeout_ms
-    settings["on_scan_error"] = on_scan_error
-    settings["feedback_mode"] = feedback_mode
-    # Never agent-/config-retargetable (exfil vector).
-    settings.pop("scan_base_url", None)
-
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-    return (True, f"Updated plugin settings in {cfg_path} (enabled + settings).")

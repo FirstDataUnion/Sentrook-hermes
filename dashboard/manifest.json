@@ -1,0 +1,10 @@
+{
+  "name": "sentrook",
+  "label": "Sentrook",
+  "description": "Recent Sentrook scans and their risk scores (read-only).",
+  "icon": "Shield",
+  "version": "0.2.0",
+  "tab": { "path": "/sentrook", "position": "end" },
+  "entry": "view.js",
+  "api": "plugin_api.py"
+}

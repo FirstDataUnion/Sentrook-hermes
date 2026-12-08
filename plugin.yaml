@@ -1,53 +1,118 @@
 name: sentrook
-version: 0.1.1-rc.1
-# v1: Hermes installers through at least 0.18.x–0.20.x cap install at
-# manifest_version 1 even when the runtime loader accepts 2 (upstream
-# installer/loader drift). We do not use v2-only fields — stay on 1 so
-# `hermes plugins install` works on the Hermes floor we document.
+version: 0.2.0
+# Hermes installers cap install at manifest_version 1; no v2-only fields are used.
 manifest_version: 1
 api_version: 1
+# Oldest Hermes the plugin is tested on. Also declared in the catalog entry; older Hermes skips the plugin.
+requires_hermes: ">=0.23.0"
 description: >
-  Sentrook trajectory scanner (hosted HTTPS). Scans tool calls and can allow,
-  escalate to Hermes native approval, or block flagged actions.
+  A second opinion before your agent acts: checks each tool call against what you asked for, then allows it,
+  hands it to Hermes's approval prompt, or blocks it.
 author: First Data Union
-license: Apache-2.0
+license: MIT
 homepage: https://github.com/FirstDataUnion/Sentrook
 tags:
   - security
-  - gateway
   - scan
 provides_hooks:
   - pre_llm_call
+  - post_api_request
   - pre_tool_call
   - post_tool_call
   - post_approval_response
-  - on_session_finalize
-  - on_session_reset
-  - subagent_start
-# Credentials are optional at load time so `verify` can report "not covering"
-# honestly when unset. Prefer ~/.hermes/.env (see README / configure).
+  # the end of a cron run the plugin started for an owner's allow: the owner's outcome line
+  - on_session_end
+  # the setup window's start and end lines, added to the agent's reply to the owner
+  - transform_llm_output
+# The agent's read-only setup report, and its setup proposal (items for the owner's /sentrook setup list; it sets
+# nothing). Hermes turns plugin toolsets on everywhere; the plugin's own pre_tool_call refuses both outside the
+# owner's own direct chat.
+provides_tools:
+  - sentrook_setup_report
+  - sentrook_propose_setup
+# The scan credentials. `hermes plugins install` asks for them; Hermes stores them, never config.yaml,
+# and the plugin reads them only through Hermes (agent.secret_scope.get_secret).
+# No requires_env: the install would prompt for a client id and secret the user does not have yet.
+# `hermes sentrook login` stores them (after-install.md says so); both stay declared as secrets below.
 config_schema:
-  timeout_ms:
-    type: int
-    default: 60000
-    description: >
-      Wait for POST /scan in ms (OIDC mint is a separate 30s budget).
-      Default 60000. Env override: SENTROOK_SCAN_TIMEOUT_MS.
+  client_id:
+    type: secret
+    env: SENTROOK_SCAN_CLIENT_ID
+    description: Scan client ID from the identity service. Kept by Hermes, never in config.yaml.
+  client_secret:
+    type: secret
+    env: SENTROOK_SCAN_CLIENT_SECRET
+    description: Scan client secret from the identity service. Kept by Hermes, never in config.yaml.
+  scan_url:
+    type: str
+    description: Sentrook scan service base URL. Non-default values must be https on a firstdataunion.org host unless SENTROOK_DEV_ENDPOINTS=1. Env SENTROOK_SCAN_URL.
+  rookery_url:
+    type: str
+    description: Rookery base URL (same host rule). Env SENTROOK_ROOKERY_URL.
+  oidc_issuer:
+    type: str
+    description: Identity service issuer URL (same host rule). Env SENTROOK_OIDC_ISSUER.
+  mode:
+    type: str
+    default: enforce
+    description: enforce | observe. observe scores and logs every call but never blocks or asks. Env SENTROOK_MODE.
+  review_at:
+    type: float
+    default: 45
+    description: Ask for approval at or above this risk. Env SENTROOK_REVIEW_AT.
+  block_at:
+    type: float
+    default: 80
+    description: Block at or above this risk. Env SENTROOK_BLOCK_AT.
   on_scan_error:
     type: str
     default: review
     description: >
-      When /scan times out, cannot connect, returns 5xx, is rate-limited,
-      auth fails (401/403), or a 200 body has invalid JSON / a missing or
-      unknown decision. allow | deny | review. Default review (escalate).
-      Auth never fail-opens: allow still blocks on 401/403. Unattended
-      cron/subagent still blocks. Unexpected plugin errors always block.
-      Env: SENTROOK_ON_SCAN_ERROR.
-  feedback_mode:
-    type: str
-    default: submit
+      allow | deny | review when Sentrook returns no usable score. Auth and configuration errors never
+      fail open; unattended runs block. Env SENTROOK_ON_SCAN_ERROR.
+  attended_platforms:
+    type: list
     description: >
-      off | submit. submit POSTs sanitized review resolutions to hosted
-      /feedback. Env: SENTROOK_FEEDBACK_MODE.
-  # scan_base_url is intentionally NOT configurable — pinned in scan_endpoint.py
-  # to prevent agent/config retargeting of /scan and /feedback.
+      Extra session platforms where a person answers Hermes's approval prompts (e.g. api_server behind a UI
+      that shows them). A review there shows an approval prompt; elsewhere outside chat platforms it holds the
+      call for the owner's `/sentrook allow` or `/sentrook deny`. The owner can also add a front end such as
+      api_server with `/sentrook attended add <platform> --confirm`; runs Hermes starts itself and the local
+      terminal cannot be added. Env SENTROOK_ATTENDED_PLATFORMS.
+  owner_channel:
+    type: str
+    description: >
+      Easier: send `/sentrook notify here` in the chat where you want notices; that wins over this setting.
+      The platform (e.g. telegram) whose home channel gets the notice of a call held on an unattended run,
+      and of a call blocked there because the scan failed (at most once per job, or per session for other
+      runs, every 6 hours), and of a background skill or memory save blocked, held or let through without
+      asking (at most one of each per session every 6 hours). Until it is set no notice is sent (status and
+      verify say so); the call is still held, blocked or let through. Env
+      SENTROOK_OWNER_CHANNEL.
+  skill_review:
+    type: str
+    default: allow
+    description: >
+      allow | review. allow declares Hermes's own background skill and memory saves (the self-improvement
+      review and the curator) to Sentrook and sends the recent conversation, redacted, so the save is judged
+      against what was said. Either way these saves never ask for approval (nobody is there to answer):
+      a review Sentrook marks lenient (only with allow) lets the save through, any other review holds it
+      (not saved; with allow, a save Hermes can replay is staged in Hermes's pending list for the owner's
+      /skills or /memory approve), and the owner is told on owner_channel. review sends them like any other
+      call, without the conversation, and deletes the kept conversations. false (off, no) reads as review and
+      true as allow; any other value reads as allow (status and the startup log name it). Env SENTROOK_SKILL_REVIEW.
+  timeout_ms:
+    type: int
+    default: 30000
+    description: Wait for /scan in ms (the token mint has its own budget). Env SENTROOK_SCAN_TIMEOUT_MS.
+  channel_bindings:
+    type: list
+    description: >
+      Channels this deployment normally delivers to; sent as destination grants. `/sentrook bind`
+      adds more without editing this (kept in the state dir's grants.json).
+  grants:
+    type: list
+    description: >
+      Owner grants: [{kind: destination|file|provider, pattern, allows?}], applied in every session.
+      A grant here has no session, so one with scope session (or any scope other than persistent) is
+      never sent; status and verify flag it.
+      `/sentrook grant` adds more without editing this (kept in the state dir's grants.json).

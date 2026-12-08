@@ -1,29 +1,16 @@
 # sentrook (Hermes plugin)
 
-## 0.1.1-rc.1
+Each release has an entry here, newest first, under a `## <version>` heading that matches `version` in
+`plugin.yaml`. The release workflow refuses to run without one, and the catalog pull request quotes the entries
+since the version the catalog pins.
 
-- Internal: optional local JSONL diagnostic log for maintainers investigating
-  review-card copy and scan decisions (off by default).
+## 0.2.0
 
-## 0.1.0-beta.3
+- The first public release of the Sentrook plugin for Hermes. Sentrook checks each action the bot is about to
+  take with the hosted Sentrook scan service, lets it run, asks you first, or blocks it, and holds a review from
+  an unattended run until you answer. It needs a free FIDU account.
+- Versions start again at 0.2.0, and from here each release has a plain version number with no pre-release
+  tag. Sentrook is still a public beta; a 0.x version says the same. Earlier development builds were numbered
+  `2.0.0-beta.N` and were not published to the catalog.
+  If you have an earlier build installed, uninstall it and install this one: https://firstdataunion.org/sentrook/docs/hermes/quick-start/
 
-- Keep provider prefixes when redacting secrets (`sk-ant-[REDACTED]`,
-  `Bearer [REDACTED]`, webhook path) so hosted scan can still match
-  secret-shaped rules without receiving key material.
-
-## 0.1.0-beta.2
-
-- Unexpected `pre_tool_call` errors and HTTP 200 bodies with missing/unknown
-  `decision` (or invalid JSON) fail closed instead of allowing the tool.
-- OIDC mint uses its own 30s budget; `/scan` then gets the full `timeout_ms`.
-- Scan-error `rule_key` fingerprints the pending tool and args so Always Allow
-  on a timeout cannot skip later timeouts of unrelated commands.
-- Blocked (and denied) tool calls no longer linger in the session pending map.
-- `webhook` and `homeassistant` are not treated as attended chat surfaces.
-- Operator README: uninstall and privacy; configure wizard is production-only.
-
-## 0.1.0-beta.1
-
-- Closed beta line: hosted `/scan` with Hermes `approve` + `rule_key`,
-  `hermes sentrook configure|verify`, PlanIR host-tool aliases, unattended/YOLO
-  block, and auth never fail-open on 401/403.
