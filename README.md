@@ -13,7 +13,7 @@ has already done this session. No single check decides: fixed rules, an AI model
 install combine into one risk score. Then Sentrook lets the action run, stops it, or asks you first, and it shows
 you exactly why.
 
-![The Sentrook dashboard showing one check, with its risk broken down into signals](https://firstdataunion.org/sentrook/docs/images/dashboard-risk.png)
+![The Sentrook dashboard showing one check, with its risk broken down into signals](https://raw.githubusercontent.com/FirstDataUnion/Sentrook/main/docs/images/dashboard-risk.png)
 
 Sentrook is in public beta. It needs Hermes 0.23.0 or newer and a free FIDU account.
 

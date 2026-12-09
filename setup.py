@@ -1428,7 +1428,31 @@ def apply(
         f"Remove a grant with {cmd('revoke')} <id> and a channel with {cmd('bind')} remove <channel>; "
         f"{cmd('grants')} lists what is in force."
     )
-    return "\n".join(["Set from the setup list:", *lines, end])
+    return "\n".join([apply_headline(len(changes) + len(trusts), already, not_set), *lines, end])
+
+
+def _items(n: int) -> str:
+    return f"{n} item{'' if n == 1 else 's'}"
+
+
+def apply_headline(set_n: int, already: int, not_set: int) -> str:
+    """The first line of the reply to `apply`, saying plainly whether it worked: how many items it set, how many
+    were already set and how many it could not set (each item's own line follows)."""
+    was = f" ({already} {'was' if already == 1 else 'were'} already set)" if already else ""
+    if set_n and not not_set:
+        return (
+            f"✅ Done: Sentrook set {_items(set_n)} from your setup list{was} and will stop asking you about the "
+            "work they cover."
+        )
+    if set_n:
+        return (
+            f"⚠️ Partly done: Sentrook set {set_n} of {_items(set_n + already + not_set)} from your setup list{was}; "
+            f"{not_set} could not be set, see below."
+        )
+    if not not_set:
+        which = "the item you chose was" if already == 1 else "every item you chose was"
+        return f"✅ Nothing to change: {which} already set."
+    return f"❌ Nothing was set from your setup list{was}: see below for why."
 
 
 def _apply_one(

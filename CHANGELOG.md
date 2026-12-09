@@ -4,6 +4,17 @@ Each release has an entry here, newest first, under a `## <version>` heading tha
 `plugin.yaml`. The release workflow refuses to run without one, and the catalog pull request quotes the entries
 since the version the catalog pins.
 
+## 0.2.1
+
+- `/sentrook help` is rewritten in plain words and grouped by task: getting set up, calls held while nobody was
+  watching, what Sentrook did, allowing routine work, and people and chats you know. It ends with a link to the
+  commands page, which lists every option.
+- A word `/sentrook` does not know now answers "Command not recognised. Please try /sentrook help for a list of
+  commands." instead of the whole list.
+- `/sentrook setup apply` now starts its reply with a plain line saying whether it worked, such as "✅ Done: Sentrook
+  set 3 items from your setup list and will stop asking you about the work they cover.", or what was only partly
+  done or not set.
+
 ## 0.2.0
 
 - The first public release of the Sentrook plugin for Hermes. Sentrook checks each action the bot is about to

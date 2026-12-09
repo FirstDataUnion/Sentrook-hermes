@@ -345,9 +345,9 @@
     });
   }
 
-  /** The plugin's command for `verb` on this host (`/sentrook-grant` or `/sentrook grant`). */
+  /** The plugin's command for `verb` on this host (`/sentrook grant` on both hosts). */
   function cmdOf(model) {
-    var prefix = (model.commands && model.commands.prefix) || "/sentrook-";
+    var prefix = (model.commands && model.commands.prefix) || "/sentrook ";
     return function (verb) {
       return prefix + verb;
     };

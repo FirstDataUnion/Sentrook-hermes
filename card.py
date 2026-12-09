@@ -59,9 +59,9 @@ HOSTS: dict[str, dict[str, Any]] = {
     "openclaw": {
         "budget": 500,
         "title_max": 80,
-        "cmd": "/sentrook-{}",
+        "cmd": "/sentrook {}",
         "always": '"Always allow"',
-        "login": "Send /sentrook-login to the agent in a direct message, or run on the gateway machine: openclaw sentrook login",
+        "login": "Send /sentrook login to the agent in a direct message, or run on the gateway machine: openclaw sentrook login",
     },
 }
 
@@ -556,7 +556,7 @@ def error_lines(cause: str, host: str) -> list[str]:
     lines = [ERROR_CAUSES[cause].format(login=HOSTS[host]["login"]), ERROR_RUNS_UNCHECKED]
     if host == "hermes":
         lines.append(ERROR_SESSION_NOTE)
-    lines.append(f"Status: {HOSTS[host]['cmd'].format('status')}")
+    lines.append("Status: /sentrook status")  # open to everyone, the same on both hosts
     return lines
 
 

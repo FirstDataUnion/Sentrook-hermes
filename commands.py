@@ -627,27 +627,116 @@ def _feedback_line(settings: dict[str, Any], env: dict[str, str] | None) -> str:
     return f"feedback mode: on (daily usage counts; {CMD('feedback show')})"
 
 
+#: Where every option of every command is described.
+COMMANDS_PAGE = "https://firstdataunion.org/sentrook/docs/hermes/commands/"
+
+#: The help list, in groups: each line is what to type after `/sentrook` and, in plain words, what it does. It names
+#: the common forms only; `COMMANDS_PAGE` has every option. Every command but `approve` (an old name for `allow`) is
+#: listed. The OpenClaw plugin's list is the same but for `attended` (integrations/fixtures/help/help.json).
+HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        "Getting set up",
+        (
+            ("status", "Is Sentrook signed in and working?"),
+            ("login", "Sign in with your FIDU account."),
+            ("notify here", "Send Sentrook's notices to this chat."),
+            (
+                "attended add <platform>",
+                "A platform where you answer Hermes's approval prompts yourself.",
+            ),
+            (
+                "setup",
+                "Show your setup list: routine work Sentrook can stop asking you about, and a code to accept it.",
+            ),
+            (
+                "setup apply <code>",
+                "Accept everything on the list, using its code. Add item numbers (1,3) to accept only those.",
+            ),
+        ),
+    ),
+    (
+        "Calls held while nobody was watching",
+        (
+            ("allow <id>", "Let the held call run. The id is in Sentrook's notice."),
+            ("deny <id>", "Refuse it: that job is refused the same call for 30 days."),
+            ("dismiss <id>", "Take it off the list without answering (all: every held call)."),
+            ("passes", "What your answers have allowed or refused."),
+        ),
+    ),
+    (
+        "What Sentrook did",
+        (
+            ("history", "The last 10 checks (add a number for more)."),
+            (
+                "why <id>",
+                "Why Sentrook allowed, asked about or blocked one call (last: the latest).",
+            ),
+            (
+                "report <id>",
+                "Send us a check Sentrook got wrong. It shows exactly what would be sent first.",
+            ),
+        ),
+    ),
+    (
+        "Allowing routine work yourself",
+        (
+            ("grants", "What Sentrook lets through without asking, with each one's id."),
+            (
+                "grant <kind> <pattern>",
+                "Let a website, file, tool provider or repo through in this chat (--persistent: everywhere).",
+            ),
+            ("revoke <id>", "Remove a grant."),
+            ("bind add <channel>", "A chat channel your jobs normally post to."),
+            (
+                "snooze",
+                "For an hour, let through calls that would ask you first in this chat (off: end it).",
+            ),
+        ),
+    ),
+    (
+        "People and chats you know",
+        (
+            ("trust-chat add <chat>", "A group chat whose members you all know."),
+            ("trust-user add <person>", "A person you know."),
+            (
+                "me add <address>",
+                "An address of yours, such as your email, so a call sending to it is sending to you.",
+            ),
+        ),
+    ),
+    (
+        "Other",
+        (
+            ("feedback", "The usage counts Sentrook sends, and how to see or stop them."),
+            ("help", "This list."),
+        ),
+    ),
+)
+
+
 def run_help(
     rest: str = "",
     settings: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
     who: Who | None = None,
 ) -> str:
-    usage = {name: f"{name} {c.args}".rstrip() for name, c in COMMANDS.items()}
-    width = max(map(len, usage.values()))
-    lines = [
-        f"/sentrook {usage[name].ljust(width)}  {c.summary}"
-        + (" (owner only)" if c.owner_only else "")
-        for name, c in COMMANDS.items()
+    width = max(len(CMD(usage)) for _, lines in HELP for usage, _ in lines)
+    out = [
+        "Sentrook commands. Only the owner can run them, except status and help: in your own direct message to the",
+        "bot, or as hermes sentrook <command> on the machine.",
     ]
-    lines.append(
-        "Where /sentrook goes to the model (API server, --oneshot): hermes sentrook <command>"
-    )
+    for title, lines in HELP:
+        out += ["", title, *(f"  {CMD(usage).ljust(width)}  {text}" for usage, text in lines)]
+    out += [
+        "",
+        f"Every option: {COMMANDS_PAGE}",
+        "Where /sentrook goes to the model (API server, --oneshot): hermes sentrook <command>",
+    ]
     if settings is not None:
         cfg = resolve_config(settings, env)
-        lines.append(owner_settings.notify_line(owner_settings.notify_of(cfg), CMD))
-        lines.append(owner_settings.attended_line(cfg))
-    return "\n".join(lines)
+        out.append(owner_settings.notify_line(owner_settings.notify_of(cfg), CMD))
+        out.append(owner_settings.attended_line(cfg))
+    return "\n".join(out)
 
 
 COMMANDS: dict[str, Subcommand] = {
@@ -846,6 +935,10 @@ COMMANDS: dict[str, Subcommand] = {
 }
 
 
+#: The reply to `/sentrook` followed by a word that names no command.
+NOT_RECOGNISED = "Command not recognised. Please try /sentrook help for a list of commands."
+
+
 def dispatch(
     raw_args: str,
     settings: dict[str, Any],
@@ -857,16 +950,18 @@ def dispatch(
     full_status: Callable[[], bool] | None = None,
     inject: hold.Inject | None = None,
 ) -> str:
-    """Run the named subcommand; empty or unknown input gets the help text. An owner-only
+    """Run the named subcommand; empty input gets the help text and an unknown word `NOT_RECOGNISED`. An owner-only
     subcommand runs through `gate`, and is refused without one. `session_id` is the session the
     command was sent from ("" for none); `chat` the chat (empty for none, as on the CLI); `send`
     sends a notice from this process; `full_status` says whether `status` may show its full text in this chat
     (unset on the CLI, which shows it all); `inject` posts a message into a Hermes session (unset on the CLI)."""
     name, _, rest = (raw_args or "").strip().partition(" ")
     name = name.lower()
+    if not name:
+        return run_help(settings=settings, env=env)
     cmd = COMMANDS.get(name)
     if cmd is None:
-        return run_help(settings=settings, env=env)
+        return NOT_RECOGNISED
     if not cmd.owner_only:
         if cmd.viewer:
             return cmd.run(rest.strip(), settings, env, full=full_status() if full_status else True)
