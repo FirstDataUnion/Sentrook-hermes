@@ -469,6 +469,8 @@ def run_login(
     deps.out("")
     for line in consent.signed_in_lines(terms):
         deps.out(line)
+    for line in consent.feedback_invite(cfg.state_dir, in_chat=False):
+        deps.out(line)
     deps.out("")
     if deps.verify is None:
         return EXIT_OK

@@ -1,5 +1,5 @@
 name: sentrook
-version: 0.2.1
+version: 0.3.0
 # Hermes installers cap install at manifest_version 1; no v2-only fields are used.
 manifest_version: 1
 api_version: 1

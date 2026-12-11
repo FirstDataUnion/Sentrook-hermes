@@ -4,6 +4,18 @@ Each release has an entry here, newest first, under a `## <version>` heading tha
 `plugin.yaml`. The release workflow refuses to run without one, and the catalog pull request quotes the entries
 since the version the catalog pins.
 
+## 0.3.0
+
+- Usage statistics are now off until you turn them on with `/sentrook feedback on`. Nothing is counted, looked up or
+  sent before that, the weekly install profile included. This applies to existing installs too: if you had them on,
+  run `/sentrook feedback on` again to keep sending them. After `hermes sentrook login` or `/sentrook login`, a line
+  asks whether you would turn them on and gives the command; it is not shown once they are on.
+- Each Hermes profile keeps its own Sentrook files. When one Hermes serves several profiles, a profile's grants, held
+  calls, logs and keys now live in that profile's home, and a grant made in one profile no longer applies in another.
+- A background save Sentrook holds is now held and not saved. Sentrook no longer puts it in Hermes's pending list,
+  and never changes or deletes anything there. To keep a held save, ask the agent for it in a chat. A change to memory
+  entries on a verified Hermes is still left to Hermes's own approval list, as before.
+
 ## 0.2.1
 
 - `/sentrook help` is rewritten in plain words and grouped by task: getting set up, calls held while nobody was

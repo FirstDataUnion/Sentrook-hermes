@@ -1,5 +1,5 @@
 upstream_repo=FirstDataUnion/Sentrook
 upstream_path=integrations/hermes/plugin
-upstream_sha=dbf8328ee386cad047b47ee96bd912aea3f87505
-plugin_version=0.2.1
-promoted_at_utc=2026-12-09T20:16:03Z
+upstream_sha=1e62429fa9954cde70165ff26ce79314a7eb18bb
+plugin_version=0.3.0
+promoted_at_utc=2026-12-11T15:11:58Z

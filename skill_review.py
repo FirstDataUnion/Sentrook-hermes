@@ -30,11 +30,10 @@ loop save is decided as an unattended run's call is, and the owner is told:
   (a chat or the terminal): unattended runs are never snoozed;
 - any other review: it is held, so not saved. It is not an approvable hold in `holds.json`: the hold keeps no
   arguments and suggests no grant for a background save, so approving could not make the save, and a curator pass
-  must not crowd out other runs' holds. When Hermes can replay it, the held save is staged in Hermes's own pending
-  store (`staging`) and the notice gives its id and Hermes's commands to look at it and approve or reject it
-  (`staged_text`); otherwise the notice says it was not saved (`stopped_text`). A destructive memory change Hermes's
-  own gate stages is let through to that gate, and the notice says what Hermes did (`staged_text`, or
-  `unstaged_text` when Hermes did not stage it). History and status record it;
+  must not crowd out other runs' holds. The notice says it was not saved (`stopped_text`); the plugin never stages it
+  in Hermes's pending store. A destructive memory change Hermes's own gate stages is let through to that gate
+  (`staging`), and the notice says what Hermes did (`staged_text`, or `unstaged_text` when Hermes did not stage it).
+  Saves an earlier version staged still show what became of them. History and status record it;
 - scan failure: as on any unattended run (`scan_error_policy`), with the scan-failure notice when it blocks.
 These notices (blocked, held, staged, not staged by Hermes, let through as lenient, let through by a snooze) are sent
 at most once per kind per session every 6 hours (`scan_failure_notice` keeps the times).

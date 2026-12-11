@@ -31,10 +31,17 @@ SIGNED_IN_TEXT: tuple[str, ...] = (
     "Sentrook is a beta and does not guarantee protection.",
     "Policy and terms: {links}.",
     "To stop, run {stop} or close your FIDU account.",
-    "Usage statistics are on; {feedback} off turns them off.",
+    "Usage statistics are off until you run {feedback} on.",
     "{feedback} show shows what is waiting to be sent, and {feedback} forget deletes it on the machine and on our "
     "server.",
 )
+#: Follows the signed-in text, after a blank line, only while usage statistics are off (`feedback_invite`). Keep it
+#: identical to `feedback_invite` in the consent fixture and to `FEEDBACK_INVITE` in `consent.ts`.
+FEEDBACK_INVITE = (
+    "It would really help us make Sentrook better if you turned on usage statistics: daily counts of what Sentrook "
+    "checked and how you answered, never your messages or files. To turn them on, run {feedback_on}."
+)
+FEEDBACK_ON_CLI = "hermes sentrook feedback on"
 TERMS_LINE = "Terms version {version} accepted."
 TERMS_LINE_DATED = "Terms version {version} accepted {date}."
 PRIVACY_URL = "https://firstdataunion.org/sentrook/privacy/"
@@ -97,6 +104,17 @@ def signed_in_lines(terms: tuple[str, str | None] | None) -> list[str]:
             .replace("{feedback}", COMMANDS["feedback"])
         )
     return out
+
+
+def feedback_invite(state_dir: Path, *, in_chat: bool) -> list[str]:
+    """The invitation to turn usage statistics on, with a blank line before it, while they are off; nothing once the
+    owner has turned them on. `in_chat`: the sign-in came from a chat, so the chat command is named."""
+    from .feedback import turned_on
+
+    if turned_on(state_dir):
+        return []
+    command = f"{COMMANDS['feedback']} on" if in_chat else FEEDBACK_ON_CLI
+    return ["", FEEDBACK_INVITE.replace("{feedback_on}", command)]
 
 
 def withdrawn_text(route: str = "login") -> str:

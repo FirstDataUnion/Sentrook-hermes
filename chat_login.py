@@ -437,6 +437,7 @@ def chat_login(rest: str, run: ChatLoginRun) -> str:
                     f'Sentrook is connected as "{name}"{login.account_phrase(signed_in.account)}. {NO_RESTART}',
                     "",
                     *consent.signed_in_lines(signed_in.terms),
+                    *consent.feedback_invite(cfg.state_dir, in_chat=True),
                 ]
             ),
         )

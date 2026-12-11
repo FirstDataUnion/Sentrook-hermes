@@ -116,10 +116,10 @@ To judge an action, the service may pass it to an AI model through OpenRouter an
 The scan service does not store the content of checks. A redacted copy of each check stays on your machine for 30
 days so that you can review it.
 
-Unless you turn them off with `/sentrook feedback off`, the plugin also sends daily usage statistics, including counts
-of how you answer checks, without message or file content. Turning them off is free and the same for everyone.
-`/sentrook feedback show` prints the next upload exactly as it will be sent. Once a week the plugin also checks a
-short hash prefix of each installed skill and MCP server name against our list of public names. A name is sent only
+Usage statistics are off until you turn them on with `/sentrook feedback on`. Then the plugin sends daily usage
+statistics, including counts of how you answer checks, without message or file content. Leaving them off is free
+and the same for everyone. `/sentrook feedback show` prints the next upload exactly as it will be sent. With them on,
+once a week the plugin also checks a short hash prefix of each installed skill and MCP server name against our list of public names. A name is sent only
 if it is public and widely used. A check you think was wrong is sent only when you choose to report it and confirm.
 
 Sentrook is a beta. It can miss a harmful action or flag a harmless one, and it does not guarantee protection.
@@ -134,8 +134,8 @@ Sentrook is a beta. It can miss a harmful action or flag a harmless one, and it 
   short set of rules in the agent's instructions.
 - **Network:** it calls the scan service (`sentrook.firstdataunion.org`) once per action, and the identity service
   (`identity.firstdataunion.org`) to sign in and to exchange your scan credentials for a short-lived token. Its only
-  other calls are the scan service's health check when you run `hermes sentrook verify`, the usage statistics, name check
-  and reports described above, and `git ls-remote` for a trusted folder that you asked it to follow.
+  other calls are the scan service's health check when you run `hermes sentrook verify`, the usage statistics and name check
+  (only after you turn them on) and the reports described above, and `git ls-remote` for a trusted folder that you asked it to follow.
 - **Files:** it writes only to its own folder, `~/.hermes/sentrook/` (`/opt/data/sentrook/` in Docker). It reads
   Hermes's `config.yaml` and its scheduled jobs.
 - **Programs:** it runs no shell commands. The only programs it starts are `git`, for a trusted folder you set; `hermes send`, to deliver a

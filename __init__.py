@@ -8,12 +8,14 @@ traffic log.
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import hmac
 import json
 import logging
 import os
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -144,9 +146,18 @@ SETTINGS_KEYS = (
 )
 
 _ctx: Any = None
-_store: Store | None = None
-_traffic: TrafficLog | None = None
-_feedback: Feedback | None = None
+#: One store per state folder and one traffic log per path: a Hermes process can serve several profiles, each turn
+#: scoped to its own home, and each profile keeps its own files.
+_stores: dict[Path, Store] = {}
+_traffics: dict[Path, TrafficLog] = {}
+#: Feedback mode's counter for each traffic log, by the log's path: a record is counted for the profile whose log it is
+#: written to, whatever thread writes it.
+_counters: dict[Path, Feedback] = {}
+#: The counter of the profile the current turn is for (context-local, like Hermes's own profile scope).
+_feedback: contextvars.ContextVar[Feedback | None] = contextvars.ContextVar(
+    "sentrook_feedback", default=None
+)
+_state_lock = threading.Lock()
 #: The plugin's own agent tools that `ctx.register_tool` took (the setup report and the setup proposal), by name,
 #: with the handler each was registered with.
 _own_tools: dict[str, Callable[..., str]] = {}
@@ -180,37 +191,46 @@ def _load() -> tuple[PluginConfig, dict[str, str]]:
 
 
 def _state(cfg: PluginConfig) -> tuple[Store, TrafficLog]:
-    global _store, _traffic, _feedback
-    if _store is None or _store.dir != cfg.state_dir:
-        _store = Store(cfg.state_dir)
+    """The store and traffic log of the profile this call is for (`cfg.state_dir`, read per turn)."""
     # Feedback mode's counter follows the config in force (its endpoints and state folder); the traffic log shows it
     # every record, also with the log itself off.
     env = dict(os.environ)
-    _feedback = feedback_for(cfg, _settings, env, hermes_home(env), hermes_config)
-    if _traffic is None or _traffic.path != cfg.traffic_log_path:
-        _traffic = TrafficLog(
-            cfg.traffic_log_path,
-            cfg.traffic_log_max_bytes,
-            cfg.traffic_log_enabled,
-            on_record=_count,
-        )
-    return _store, _traffic
+    counter = feedback_for(cfg, _settings, env, hermes_home(env), hermes_config)
+    path = cfg.traffic_log_path
+    with _state_lock:
+        store = _stores.get(cfg.state_dir)
+        if store is None:
+            store = _stores[cfg.state_dir] = Store(cfg.state_dir)
+        _counters[path] = counter
+        traffic = _traffics.get(path)
+        if traffic is None:
+            traffic = _traffics[path] = TrafficLog(
+                path,
+                cfg.traffic_log_max_bytes,
+                cfg.traffic_log_enabled,
+                on_record=lambda record, now, log=path: _count(log, record, now),
+            )
+    _feedback.set(counter)
+    return store, traffic
 
 
-def _count(record: dict[str, Any], now: datetime) -> None:
-    if _feedback is not None:
-        _feedback.observe(record, now)
+def _count(log: Path, record: dict[str, Any], now: datetime) -> None:
+    counter = _counters.get(log)
+    if counter is not None:
+        counter.observe(record, now)
 
 
 def _feedback_upload() -> None:
     """Starts the daily upload on its own thread when one is due; a scan never waits for it."""
-    if _feedback is not None:
-        _feedback.maybe_upload()
+    counter = _feedback.get()
+    if counter is not None:
+        counter.maybe_upload()
 
 
 def _feedback_error(exc: BaseException) -> None:
-    if _feedback is not None:
-        _feedback.note_error(type(exc).__name__)
+    counter = _feedback.get()
+    if counter is not None:
+        counter.note_error(type(exc).__name__)
 
 
 def _sid(kw: dict[str, Any]) -> str:
@@ -1057,16 +1077,12 @@ def _scan_one(
         elif loop_save:
             # Held, but not as an approvable hold: approving could not make the save (the hold keeps no arguments and
             # suggests no grant for a background save), and a curator pass must not crowd out other runs' holds.
-            # Where Hermes can replay it, the save is staged in Hermes's own pending store for the owner instead
-            # (`staging`). History and status record it; the owner gets a notice.
+            # The plugin never stages it in Hermes's pending store; only a destructive memory change goes on to
+            # Hermes's own gate (`staging`). History and status record it; the owner gets a notice.
             stage = _stage_background(
-                cfg, built, resp, tool_name, kw.get("args"), redactor, self_edit is not None
+                cfg, resp, tool_name, kw.get("args"), redactor, self_edit is not None
             )
-            if stage["status"] == "staged":
-                entry["decision"] = "staged"
-                directive = {"action": "block", "message": staging.STAGED_TEXT}
-                notice = _background_notice(cfg, built, resp, "staged", stage)
-            elif stage["status"] == "host":
+            if stage["status"] == "host":
                 # Hermes's own gate stages this change instead of making it: the call goes to it, and
                 # `post_tool_call` reads what it did and tells the owner.
                 entry["decision"] = "host_staging"
@@ -2188,16 +2204,15 @@ def _notice_target(cfg: PluginConfig) -> tuple[str | None, str]:
 
 def _stage_background(
     cfg: PluginConfig,
-    built: dict[str, Any],
     resp: dict[str, Any],
     tool: str,
     args: Any,
     redactor: Redactor,
     declared: bool,
 ) -> dict[str, Any]:
-    """Keeps a held background save in Hermes's pending store where it may be (`staging`). Returns what the scan
-    record says: status `staged` (with the store and the pending id), `host` (Hermes's own gate will stage it) or
-    `held` (with why not). Never raises: anything that fails holds the save as before."""
+    """Whether a held background save goes on to Hermes's own gate (`staging`). Returns what the scan record says:
+    status `host` (Hermes's own gate will stage it) or `held` (with why not). Never raises: anything that fails holds
+    the save."""
     try:
         size = len(json.dumps(args, ensure_ascii=False, default=str).encode("utf-8"))
         why = staging.refusal(
@@ -2209,28 +2224,13 @@ def _stage_background(
         )
         if why is not None:
             return {"status": "held", "reason": why}
-        p = staging.plan(tool, args, redactor)
-        if isinstance(p, str):
-            return {"status": "held", "reason": p}
-        if p.by == "hermes":
-            return {"status": "host", "store": p.store, "by": "hermes"}
-        text = staging.summary(p, rule=resp.get("enforced") == "review")
-        pending_id, reason = staging.stage(p, text, cfg.state_dir)
+        p = staging.plan(tool, args)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("sentrook could not stage a held background save: %s", exc)
+        logger.warning("sentrook could not check a held background save: %s", exc)
         return {"status": "held", "reason": "failed"}
-    if pending_id is None:
-        if reason != "over_cap":
-            logger.warning("sentrook could not stage a held background save: %s", reason)
-        return {"status": "held", "reason": reason}
-    return {
-        "status": "staged",
-        "store": p.store,
-        "id": pending_id,
-        "by": "sentrook",
-        # a new skill only: one already there says nothing about the owner's answer
-        **({"creates": creates} if (creates := staging.creates_new(p.creates)) else {}),
-    }
+    if isinstance(p, str):
+        return {"status": "held", "reason": p}
+    return {"status": "host", "store": p.store, "by": "hermes"}
 
 
 def _background_info(built: dict[str, Any], resp: dict[str, Any]) -> dict[str, Any] | None:
@@ -3051,7 +3051,6 @@ def _host_staging_done(cfg: PluginConfig, entry: dict[str, Any], status: str, re
                 "id": outcome["id"],
                 "by": "hermes",
             }
-            staging.keep_private(staging.MEMORY, outcome["id"])
         info = entry.pop("_background", None)
         notice = _send_background_notice(cfg, info, notice_kind, stage)
         traffic = _state(cfg)[1]

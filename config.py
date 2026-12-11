@@ -463,11 +463,38 @@ class PluginConfig:
 
 
 def hermes_home(env: dict[str, str]) -> Path:
-    """`HERMES_HOME` is Hermes's own directory (`~/.hermes`, or `/opt/data` in the Docker image)."""
-    explicit = (env.get("HERMES_STATE_DIR") or env.get("HERMES_HOME") or "").strip()
+    """The Hermes home this call is for, read on every call: `HERMES_STATE_DIR` when set; else the home of the
+    profile Hermes is serving this turn, when that is not the process's own (`turn_home`); else `HERMES_HOME`; else
+    `~/.hermes` (`/opt/data` in the Docker image sets `HERMES_HOME`).
+
+    One Hermes process can serve several profiles, each turn scoped to its own home. Every file the plugin keeps
+    (grants, held calls, logs, the install's keys) lives under this home, so each profile keeps its own and a grant
+    made in one profile never applies in another."""
+    pinned = (env.get("HERMES_STATE_DIR") or "").strip()
+    if pinned:
+        return Path(pinned)
+    turn = turn_home()
+    if turn is not None:
+        return turn
+    explicit = (env.get("HERMES_HOME") or "").strip()
     if explicit:
         return Path(explicit)
     return Path(env.get("HOME", "").strip() or str(Path.home())) / ".hermes"
+
+
+def turn_home() -> Path | None:
+    """The home of the profile Hermes is serving the current turn, from Hermes's own `get_hermes_home` (context-local,
+    set per turn), when it is not this process's own home (`get_process_hermes_home`). None for a turn of the process's
+    own profile, outside Hermes, or when Hermes cannot say: the plugin then reads `HERMES_HOME` as before."""
+    try:
+        from hermes_constants import get_hermes_home, get_process_hermes_home
+
+        turn, own = get_hermes_home(), get_process_hermes_home()
+        if os.path.realpath(turn) == os.path.realpath(own):
+            return None
+        return Path(turn)
+    except Exception:  # noqa: BLE001 - outside Hermes, or an older Hermes: one home per process
+        return None
 
 
 def resolve_state_dir(env: dict[str, str], override: Any = None) -> Path:

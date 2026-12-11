@@ -599,8 +599,8 @@ FEEDBACK_USAGE = f"usage: {CMD('feedback')} [show|on|off|forget]"
 def run_feedback(
     rest: str, settings: dict[str, Any], env: dict[str, str] | None = None, who: Who | None = None
 ) -> str:
-    """Feedback mode: `show` prints the next upload exactly as it will be sent; `off` stops counting and uploads;
-    `on` undoes it; `forget` empties the outbox and asks the server to delete what it holds for this install."""
+    """Feedback mode, off until the owner turns it on: `on` starts counting and the daily upload; `show` prints the
+    next upload exactly as it will be sent; `off` stops counting and uploads; `forget` empties the outbox and asks the server to delete what it holds for this install."""
     verb = rest.strip().lower() or "show"
     if verb not in ("show", "on", "off", "forget"):
         return FEEDBACK_USAGE
@@ -623,7 +623,7 @@ def _feedback_line(settings: dict[str, Any], env: dict[str, str] | None) -> str:
         resolve_config(settings, env), lambda: settings, env, hermes_home(env), hermes_config
     )
     if fb.is_off():
-        return "feedback mode: off"
+        return f"feedback mode: off (usage counts are sent only after {CMD('feedback on')})"
     return f"feedback mode: on (daily usage counts; {CMD('feedback show')})"
 
 
@@ -707,7 +707,7 @@ HELP: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "Other",
         (
-            ("feedback", "The usage counts Sentrook sends, and how to see or stop them."),
+            ("feedback", "Usage counts: off until you turn them on, and how to see or stop them."),
             ("help", "This list."),
         ),
     ),
@@ -921,9 +921,9 @@ COMMANDS: dict[str, Subcommand] = {
         cli_rest=True,
     ),
     "feedback": Subcommand(
-        "feedback mode: daily usage counts (no requests, arguments, names or messages) sent once a day; show "
-        "prints the next upload exactly as it will be sent; off stops counting and sending; forget deletes the "
-        "local counts and what our server holds for this install",
+        "feedback mode: daily usage counts (no requests, arguments, names or messages), off until you turn it on; "
+        "on starts counting and sending once a day; show prints the next upload exactly as it will be sent; off "
+        "stops counting and sending; forget deletes the local counts and what our server holds for this install",
         run_feedback,
         args="[show|on|off|forget]",
         owner_only=True,
